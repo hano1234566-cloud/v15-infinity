@@ -183,21 +183,21 @@ COINS_60 = ["BTC/USDT:USDT","ETH/USDT:USDT","SOL/USDT:USDT","AVAX/USDT:USDT","NE
 # 60 coins exactly: CFX in, PEOPLE out (final list confirmed 2026-11-03).
 
 STATE_FILE = "state.json"
-LOSS_FIXED = -0.20
+LOSS_FIXED = -0.80
 FEE = 0.04
-LEVELS = [(0.30, 0.10), (0.80, 0.50), (1.20, 0.80), (2.00, 1.40), (3.00, 2.50), (5.00, 4.20)]
+LEVELS = [(1.20, 0.40), (3.20, 2.00), (4.80, 3.20), (8.00, 5.60), (12.00, 10.00), (20.00, 16.80)]
 # Best profit-taking, added 2026-11-04 on user 'add the best':
-# - Closer trailing stops at high profits (3.00->2.50, 5.00->4.20) so less peak profit is given back.
-# - Partial close: first time net >= 1.20, close 50% at market, lock that profit, rest runs with trailing stop.
-PARTIAL_CLOSE_NET = 1.20
+# - Closer trailing stops at high profits (12.00->10.00, 20.00->16.80) so less peak profit is given back.
+# - Partial close: first time net >= 4.80, close 50% at market, lock that profit, rest runs with trailing stop.
+PARTIAL_CLOSE_NET = 4.80
 PARTIAL_CLOSE_FRACTION = 0.5
 LEVERAGE = 5
-USD_PER_TRADE = 5
+USD_PER_TRADE = 20
 MAX_OPEN_TRADES = 6  # User approved 2026-11-05: 6 open trades TOTAL, including already-open ones
-# Emergency close, authorized by user 2026-11-04: if a trade is still open and net <= -1.00,
+# Emergency close, authorized by user 2026-11-04: if a trade is still open and net <= -4.00,
 # the stop has failed to close it, so close it at market immediately to keep loss small.
-# -1.00 is the max emergency loss per trade in this version, not -12, not unlimited.
-EMERGENCY_CLOSE_NET = -1.00
+# -4.00 is the max emergency loss per trade in this version, not -12, not unlimited.
+EMERGENCY_CLOSE_NET = -4.00
 
 def load_state():
     if os.path.exists(STATE_FILE):
@@ -432,8 +432,8 @@ def startup_orphan_sweep():
 
 
 def open_trial_positions(symbols=None, usd=USD_PER_TRADE, leverage=LEVERAGE):
-    # Once at startup only, NOT every loop. $5 notional per position
-    # (margin about $1 at 5x isolated, NOT $5 margin / $25 notional).
+    # Once at startup only, NOT every loop. $20 notional per position
+    # (margin about $4 at 5x isolated, NOT $20 margin / $100 notional).
     # User rule: symbols are NOT fixed to NEAR/ARB. Select strong-chart coins.
     if symbols is None:
         symbols = select_strong_coins(limit=MAX_OPEN_TRADES)
@@ -521,7 +521,7 @@ def check_positions():
             # User rule 2026-11-04: trades must be present whether old or new, and bot follows them.
             # Previously old trades outside COINS_60 were logged only and skipped for stop/partial/emergency.
             print(f"PERF {symbol} side={pos.get('side')} entry={pos.get('entryPrice')} contracts={contracts} gross={gross} net_after_fee={net:.2f} in_list={symbol in COINS_60} MANAGED=True")
-            # Emergency act: stop failed, position still open and bleeding past -1.00.
+            # Emergency act: stop failed, position still open and bleeding past -4.00.
             if net <= EMERGENCY_CLOSE_NET:
                 try:
                     close_side = 'sell' if pos.get('side', 'long') == 'long' else 'buy'
@@ -589,7 +589,7 @@ def check_positions():
             print(f"[{symbol}] gross={gross} net={net:.2f} contracts={contracts} SL {curr}->{new}")
             # V30036 fix (1): initial stop. Previously place_stop_loss_real ran
             # ONLY when the level rose (new > curr), so a fresh position never
-            # got its -0.20 stop on the exchange. Now, if no stop order is
+            # got its -0.80 stop on the exchange. Now, if no stop order is
             # proven in state (no order_id recorded), place the stop at the
             # CURRENT level (new == curr, starting at LOSS_FIXED) as well.
             # State is updated only on success (same pattern as before); if
