@@ -183,21 +183,21 @@ COINS_60 = ["BTC/USDT:USDT","ETH/USDT:USDT","SOL/USDT:USDT","AVAX/USDT:USDT","NE
 # 60 coins exactly: CFX in, PEOPLE out (final list confirmed 2026-11-03).
 
 STATE_FILE = "state.json"
-LOSS_FIXED = -0.80
+LOSS_FIXED = -4.00
 FEE = 0.04
-LEVELS = [(1.20, 0.40), (3.20, 2.00), (4.80, 3.20), (8.00, 5.60), (12.00, 10.00), (20.00, 16.80)]
+LEVELS = [(6.00, 2.00), (16.00, 10.00), (24.00, 16.00), (40.00, 28.00), (60.00, 50.00), (100.00, 84.00)]
 # Best profit-taking, added 2026-11-04 on user 'add the best':
 # - Closer trailing stops at high profits (12.00->10.00, 20.00->16.80) so less peak profit is given back.
 # - Partial close: first time net >= 4.80, close 50% at market, lock that profit, rest runs with trailing stop.
-PARTIAL_CLOSE_NET = 4.80
+PARTIAL_CLOSE_NET = 24.00
 PARTIAL_CLOSE_FRACTION = 0.5
-LEVERAGE = 5
-USD_PER_TRADE = 20
+LEVERAGE = 10
+USD_PER_TRADE = 100
 MAX_OPEN_TRADES = 6  # User approved 2026-11-05: 6 open trades TOTAL, including already-open ones
 # Emergency close, authorized by user 2026-11-04: if a trade is still open and net <= -4.00,
 # the stop has failed to close it, so close it at market immediately to keep loss small.
 # -4.00 is the max emergency loss per trade in this version, not -12, not unlimited.
-EMERGENCY_CLOSE_NET = -4.00
+EMERGENCY_CLOSE_NET = -20.00
 
 def load_state():
     if os.path.exists(STATE_FILE):
