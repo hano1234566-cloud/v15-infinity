@@ -99,6 +99,22 @@
 # LEVERAGE 5, USD_PER_TRADE 5, MAX_OPEN_TRADES 6, EMERGENCY_CLOSE_NET -1.00,
 # COINS_60, opening logic and coin selection UNTOUCHED.
 
+# V30039 2026-12-31 (STOP-CANCEL FIX ONLY, owner order "سوي فقط الغاء الاول").
+# Nothing else changed: entries, candles, emergency close, LEVELS,
+# LOSS_FIXED, PARTIAL, LEVERAGE, USD_PER_TRADE, MAX_OPEN_TRADES, coin list
+# all UNCHANGED.
+# The bot's stop-loss is an OKX ALGO order (ordType 'conditional').
+# V30037 canceled it with the PLAIN cancel endpoint and listed it with
+# ordType 'trigger', so the old stop was never found or canceled, a
+# 'not found' reply was read as "gone", and a new stop was stacked on top.
+# Now: cancel with {'trigger': True} (algo endpoint), list with ordType
+# 'conditional' and 'oco', and count a stop as gone ONLY after re-reading
+# the open algo orders and not finding it. If the list cannot be read,
+# nothing new is placed this cycle (retry in 5s).
+# A stop counts as the bot's own if it carries a stop-loss trigger AND is
+# reduce-only OR closes the position side (long+sell / short+buy).
+# NOT tested against OKX (live or demo) - syntax/offline checks only.
+
 import ccxt, os, json, time, threading
 from datetime import datetime
 # UI cache, updated by a background scanner, so the homepage is fast.
@@ -198,6 +214,8 @@ MAX_OPEN_TRADES = 6  # User approved 2026-11-05: 6 open trades TOTAL, including 
 # the stop has failed to close it, so close it at market immediately to keep loss small.
 # -4.00 is the max emergency loss per trade in this version, not -12, not unlimited.
 EMERGENCY_CLOSE_NET = -20.00
+# V30039 fix (1): OKX algo order types that can hold the bot's stop-loss.
+STOP_ALGO_TYPES = ('conditional', 'oco')
 
 def load_state():
     if os.path.exists(STATE_FILE):
@@ -350,60 +368,89 @@ def place_stop_loss_real(symbol, trigger_price, position_size, side='long', last
         return False, None
 
 def _is_bot_stop_order(order):
-    # The bot's own stops only: reduce-only AND carrying a stop trigger.
-    # Anything else on the account is never touched by the cleanup.
+    # V30039: the bot's own stops = a stop-loss trigger AND (reduce-only OR
+    # closing the position side). In OKX long/short mode reduceOnly can come
+    # back "false", so the closing direction is also accepted.
     try:
-        if not order.get('reduceOnly'):
-            return False
-        if order.get('stopPrice'):
-            return True
         info = order.get('info') or {}
-        return bool(info.get('slTriggerPx'))
+        has_sl = bool(info.get('slTriggerPx') or order.get('stopLossPrice')
+                      or order.get('stopPrice') or order.get('triggerPrice'))
+        if not has_sl:
+            return False
+        if order.get('reduceOnly') or str(info.get('reduceOnly', '')).lower() == 'true':
+            return True
+        pos_side = info.get('posSide')
+        side = info.get('side') or order.get('side')
+        return (pos_side == 'long' and side == 'sell') or (pos_side == 'short' and side == 'buy')
     except Exception:
         return False
 
 
-def _cancel_one_stop(symbol, order_id):
-    # True if the order is gone afterwards (canceled now, or already gone:
-    # OKX 51603 / not-found both mean it cannot stack or fire anymore).
-    # False only when the cancel genuinely failed and the order may live.
-    try:
-        exchange.cancel_order(order_id, symbol)
-        print(f"[{symbol}] CLEANUP canceled stop id={order_id}")
+def fetch_stop_orders(symbol=None):
+    # V30039 fix (1): open ALGO orders (where the stop-loss lives).
+    # Returns (ok, orders); ok is False if any list could not be read.
+    ok = True
+    orders = []
+    seen = set()
+    for ord_type in STOP_ALGO_TYPES:
+        try:
+            got = exchange.fetch_open_orders(symbol, None, None, {'ordType': ord_type}) or []
+        except Exception as e:
+            print(f"[{symbol or 'ALL'}] STOPS fetch failed (ordType={ord_type}): {e}")
+            ok = False
+            continue
+        for o in got:
+            oid = o.get('id')
+            if oid and oid not in seen:
+                seen.add(oid)
+                orders.append(o)
+    return ok, orders
+
+
+def _cancel_stops_verified(symbol, order_ids):
+    # V30039 fix (1): cancel through the ALGO endpoint, then re-read the open
+    # algo orders. True ONLY if none of order_ids is still open. A failed
+    # re-read counts as not verified (False), so nothing new gets stacked.
+    order_ids = [i for i in order_ids if i]
+    if not order_ids:
         return True
-    except Exception as e:
-        msg = str(e).lower()
-        if '51603' in msg or 'not found' in msg or 'not exist' in msg or 'does not exist' in msg:
-            print(f"[{symbol}] CLEANUP stop id={order_id} already gone ({e})")
-            return True
-        print(f"[{symbol}] CLEANUP cancel FAILED id={order_id}: {e}")
+    for oid in order_ids:
+        try:
+            exchange.cancel_order(oid, symbol, {'trigger': True})
+            print(f"[{symbol}] CLEANUP cancel sent stop id={oid}")
+        except Exception as e:
+            # Not trusted either way: the re-read below decides.
+            print(f"[{symbol}] CLEANUP cancel reply id={oid}: {e}")
+    time.sleep(1)
+    ok, after = fetch_stop_orders(symbol)
+    if not ok:
+        print(f"[{symbol}] CLEANUP NOT VERIFIED - could not re-read open stops")
         return False
+    still = {o.get('id') for o in after} & set(order_ids)
+    if still:
+        print(f"[{symbol}] CLEANUP FAILED - still open: {sorted(still)}")
+        return False
+    print(f"[{symbol}] CLEANUP verified gone: {order_ids}")
+    return True
+
+
+def _cancel_one_stop(symbol, order_id):
+    return _cancel_stops_verified(symbol, [order_id])
 
 
 def sweep_symbol_stops(symbol, keep_id=None):
-    # Best-effort: cancel every leftover bot stop for this symbol found via
-    # open-orders fetch (plain and trigger/algo variants). Returns False
-    # only when a stop we could SEE could not be canceled. A failed fetch
-    # just logs: unseen orders cannot be canceled, but they must not block
-    # stop placement either (the recorded-order cancel is the hard gate).
-    ok_all = True
-    seen = set()
-    for params in (None, {'trigger': True}):
-        try:
-            orders = exchange.fetch_open_orders(symbol) if params is None else exchange.fetch_open_orders(symbol, None, None, params)
-        except Exception as e:
-            print(f"[{symbol}] SWEEP fetch_open_orders failed (params={params}): {e}")
-            continue
-        for o in orders or []:
-            oid = o.get('id')
-            if not oid or oid == keep_id or oid in seen:
-                continue
-            seen.add(oid)
-            if not _is_bot_stop_order(o):
-                continue
-            if not _cancel_one_stop(symbol, oid):
-                ok_all = False
-    return ok_all
+    # Cancel every leftover bot stop for this symbol. False if the open
+    # stops cannot be read or any of them is still open afterwards; the
+    # caller then places NOTHING this cycle and retries.
+    ok, orders = fetch_stop_orders(symbol)
+    if not ok:
+        return False
+    targets = [o.get('id') for o in orders
+               if o.get('id') and o.get('id') != keep_id and _is_bot_stop_order(o)]
+    if not targets:
+        return True
+    print(f"[{symbol}] SWEEP leftover stops: {targets}")
+    return _cancel_stops_verified(symbol, targets)
 
 
 def startup_orphan_sweep():
@@ -414,21 +461,16 @@ def startup_orphan_sweep():
     except Exception as e:
         print(f"[SWEEP] startup sweep skipped, fetch_positions failed: {e}")
         return
-    seen = set()
-    for params in (None, {'trigger': True}):
-        try:
-            orders = exchange.fetch_open_orders(None) if params is None else exchange.fetch_open_orders(None, None, None, params)
-        except Exception as e:
-            print(f"[SWEEP] startup fetch_open_orders failed (params={params}): {e}")
-            continue
-        for o in orders or []:
-            oid = o.get('id')
-            sym = o.get('symbol')
-            if not oid or oid in seen or not sym or sym in open_syms:
-                continue
-            seen.add(oid)
-            if _is_bot_stop_order(o):
-                _cancel_one_stop(sym, oid)
+    ok, orders = fetch_stop_orders(None)
+    if not ok:
+        print("[SWEEP] startup sweep: some stop lists could not be read")
+    by_sym = {}
+    for o in orders:
+        sym = o.get('symbol')
+        if sym and sym not in open_syms and _is_bot_stop_order(o):
+            by_sym.setdefault(sym, []).append(o.get('id'))
+    for sym, ids in by_sym.items():
+        _cancel_stops_verified(sym, ids)
 
 
 def open_trial_positions(symbols=None, usd=USD_PER_TRADE, leverage=LEVERAGE):
